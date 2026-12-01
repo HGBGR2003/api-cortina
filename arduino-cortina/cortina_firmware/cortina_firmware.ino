@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <EEPROM.h>
 #include <Stepper.h>
 #include <SoftwareSerial.h>
 #include <avr/pgmspace.h>
@@ -31,11 +32,24 @@ const int           LIGHT_HYSTERESIS_MARGIN = 30;
 const unsigned long LIGHT_DEBOUNCE_MS       = 3000UL;
 const unsigned long LDR_SAMPLE_INTERVAL_MS  = 50UL;
 
-const char     WIFI_SSID[]  = "SUA_REDE_WIFI";
-const char     WIFI_PASS[]  = "SUA_SENHA_WIFI";
-const char     API_HOST[]   = "192.168.1.100";
+// Valores padrao de rede. Sao usados so enquanto nada foi salvo pelos
+// comandos REDE / SENHA / HOST do Monitor Serial (ficam gravados na EEPROM).
+const char     DEFAULT_WIFI_SSID[] PROGMEM = "SUA_REDE_WIFI";
+const char     DEFAULT_WIFI_PASS[] PROGMEM = "SUA_SENHA_WIFI";
+const char     DEFAULT_API_HOST[]  PROGMEM = "192.168.1.100";
 const uint16_t API_PORT     = 8080;
 const char     AUTH_TOKEN[] = "cortina-secret-token-2025";
+
+const uint8_t NET_CFG_MAGIC0  = 'C';
+const uint8_t NET_CFG_MAGIC1  = '1';
+const int     NET_CFG_ADDRESS = 0;
+
+struct NetConfig {
+  uint8_t magic[2];
+  char    ssid[33];
+  char    pass[64];
+  char    host[40];
+};
 
 const unsigned long SYNC_INTERVAL_MS     = 3000UL;
 const unsigned long ESP_BOOT_PROBE_MS    = 800UL;
@@ -133,6 +147,9 @@ unsigned long lastSyncMs           = 0UL;
 bool          espWifiHasAp         = false;
 bool          espBackoffAfterClose = false;
 
+NetConfig netCfg;
+bool      netCfgFromEeprom = false;
+
 void disableMotorCoils();
 void setCurtainState(CurtainState newState);
 bool isMotorMoving();
@@ -157,6 +174,12 @@ void buildHttpSyncRequest();
 void handleEspLine(const char* line);
 void pollEspSerialNonBlocking();
 void updateEspClient();
+void loadNetConfig();
+void saveNetConfig();
+void printNetConfig();
+bool handleNetCommand(char* line);
+void reconnectWifi();
+void buildCwjapCommand();
 
 void disableMotorCoils() {
   digitalWrite(PIN_MOTOR_IN1, LOW);
@@ -486,12 +509,138 @@ void printStatus() {
   } else {
     Serial.println(F("CONECTANDO..."));
   }
+  Serial.print(F("Rede / API     : "));
+  Serial.print(netCfg.ssid);
+  Serial.print(F(" / "));
+  Serial.print(netCfg.host);
+  Serial.print(':');
+  Serial.println(API_PORT);
   Serial.println(F("------------------------------------"));
 }
 
 void printHelp() {
   Serial.println(F("Comandos de bancada: ABRIR | FECHAR | PARAR | AUTO | INVERTER | STATUS | HELP"));
+  Serial.println(F("Comandos de rede   : REDE <nome> | SENHA <senha> | HOST <ip> | CONFIG | CONECTAR"));
   Serial.println(F("Protocolo compacto : CMD:M=<A|M>,R=<S|I>,T=<O|C|S>,TH=<0-1023>"));
+}
+
+void loadNetConfig() {
+  EEPROM.get(NET_CFG_ADDRESS, netCfg);
+  netCfgFromEeprom = (netCfg.magic[0] == NET_CFG_MAGIC0 && netCfg.magic[1] == NET_CFG_MAGIC1);
+  if (!netCfgFromEeprom) {
+    strncpy_P(netCfg.ssid, DEFAULT_WIFI_SSID, sizeof(netCfg.ssid));
+    strncpy_P(netCfg.pass, DEFAULT_WIFI_PASS, sizeof(netCfg.pass));
+    strncpy_P(netCfg.host, DEFAULT_API_HOST, sizeof(netCfg.host));
+  }
+  netCfg.ssid[sizeof(netCfg.ssid) - 1] = '\0';
+  netCfg.pass[sizeof(netCfg.pass) - 1] = '\0';
+  netCfg.host[sizeof(netCfg.host) - 1] = '\0';
+}
+
+void saveNetConfig() {
+  netCfg.magic[0] = NET_CFG_MAGIC0;
+  netCfg.magic[1] = NET_CFG_MAGIC1;
+  EEPROM.put(NET_CFG_ADDRESS, netCfg);
+  netCfgFromEeprom = true;
+}
+
+void printNetConfig() {
+  Serial.println(F("---------- CONFIG DE REDE ----------"));
+  Serial.print(F("Rede (REDE)    : "));
+  Serial.println(netCfg.ssid);
+  Serial.print(F("Senha (SENHA)  : "));
+  Serial.print(strlen(netCfg.pass));
+  Serial.println(F(" caracteres (oculta)"));
+  Serial.print(F("API (HOST)     : "));
+  Serial.print(netCfg.host);
+  Serial.print(':');
+  Serial.println(API_PORT);
+  Serial.print(F("Origem         : "));
+  Serial.println(netCfgFromEeprom ? F("salva na EEPROM") : F("padrao do codigo"));
+  Serial.println(F("------------------------------------"));
+}
+
+// Comandos REDE / SENHA / HOST / CONFIG / CONECTAR. Retorna true se tratou a linha.
+bool handleNetCommand(char* line) {
+  char*   field   = nullptr;
+  uint8_t maxLen  = 0;
+  uint8_t skip    = 0;
+
+  if (strncasecmp_P(line, PSTR("REDE"), 4) == 0 && (line[4] == ' ' || line[4] == '\0')) {
+    field = netCfg.ssid;  maxLen = sizeof(netCfg.ssid) - 1;  skip = 4;
+  } else if (strncasecmp_P(line, PSTR("SENHA"), 5) == 0 && (line[5] == ' ' || line[5] == '\0')) {
+    field = netCfg.pass;  maxLen = sizeof(netCfg.pass) - 1;  skip = 5;
+  } else if (strncasecmp_P(line, PSTR("HOST"), 4) == 0 && (line[4] == ' ' || line[4] == '\0')) {
+    field = netCfg.host;  maxLen = sizeof(netCfg.host) - 1;  skip = 4;
+  } else if (strcasecmp_P(line, PSTR("CONFIG")) == 0) {
+    printNetConfig();
+    return true;
+  } else if (strcasecmp_P(line, PSTR("CONECTAR")) == 0) {
+    reconnectWifi();
+    return true;
+  } else {
+    return false;
+  }
+
+  const char* value = line + skip;
+  if (*value == ' ') {
+    value++;
+  }
+  size_t len = strlen(value);
+  bool emptyAllowed = (field == netCfg.pass);  // rede aberta = senha vazia
+  if ((len == 0 && !emptyAllowed) || len > maxLen) {
+    Serial.print(F("[REDE] Valor invalido. Tamanho maximo: "));
+    Serial.print(maxLen);
+    Serial.println(F(" caracteres."));
+    return true;
+  }
+
+  strcpy(field, value);
+  saveNetConfig();
+  printNetConfig();
+  if (field == netCfg.host) {
+    Serial.println(F("[REDE] HOST salvo. Vale a partir da proxima sincronizacao."));
+  } else {
+    Serial.println(F("[REDE] Salvo. Envie CONECTAR para usar a nova rede."));
+  }
+  return true;
+}
+
+void reconnectWifi() {
+  if (espState == ESP_DISABLED) {
+    Serial.println(F("[ESP-01] Procurando o modulo..."));
+    if (!initEsp01()) {
+      Serial.println(F("[ESP-01] Modulo nao respondeu ao AT."));
+      return;
+    }
+    Serial.println(F("[ESP-01] Modulo detectado!"));
+  } else {
+    drainEspInput();
+    espSerial.println(F("AT+CIPCLOSE"));
+    waitEspResponseBlockingInit("OK", 500UL);
+    drainEspInput();
+  }
+  enterEspState(ESP_CONNECT_WIFI);
+}
+
+// Monta AT+CWJAP="rede","senha" em httpBuf, escapando " , e \ como o firmware AT exige.
+void buildCwjapCommand() {
+  const char* parts[2] = { netCfg.ssid, netCfg.pass };
+  size_t pos = strlcpy_P(httpBuf, PSTR("AT+CWJAP=\""), HTTP_BUF_SIZE);
+  for (uint8_t i = 0; i < 2; i++) {
+    for (const char* s = parts[i]; *s != '\0' && pos < HTTP_BUF_SIZE - 4; s++) {
+      if (*s == '"' || *s == ',' || *s == '\\') {
+        httpBuf[pos++] = '\\';
+      }
+      httpBuf[pos++] = *s;
+    }
+    httpBuf[pos++] = '"';
+    if (i == 0) {
+      httpBuf[pos++] = ',';
+      httpBuf[pos++] = '"';
+    }
+  }
+  httpBuf[pos] = '\0';
 }
 
 void processUsbLine(char* line) {
@@ -503,6 +652,10 @@ void processUsbLine(char* line) {
     line[--len] = '\0';
   }
   if (len == 0) {
+    return;
+  }
+
+  if (handleNetCommand(line)) {
     return;
   }
 
@@ -653,7 +806,7 @@ void buildHttpSyncRequest() {
     lo,
     lc,
     stStr,
-    API_HOST,
+    netCfg.host,
     API_PORT,
     AUTH_TOKEN
   );
@@ -667,8 +820,13 @@ void handleEspLine(const char* line) {
       enterEspState(ESP_ERROR_BACKOFF);
     }
   } else if (espState == ESP_WAIT_CHECK_WIFI) {
-    if (strstr_P(line, PSTR("+CWJAP:")) != nullptr) {
-      espWifiHasAp = true;
+    const char* ap = strstr_P(line, PSTR("+CWJAP:\""));
+    if (ap != nullptr) {
+      // So considera conectado se for a rede configurada (o ESP lembra a rede anterior).
+      ap += 8;
+      const char* end = strchr(ap, '"');
+      size_t apLen = (end != nullptr) ? (size_t)(end - ap) : strlen(ap);
+      espWifiHasAp = (apLen == strlen(netCfg.ssid) && strncmp(ap, netCfg.ssid, apLen) == 0);
     } else if (strstr_P(line, PSTR("OK")) != nullptr) {
       if (espWifiHasAp) {
         Serial.println(F("[ESP-01] Wi-Fi ja conectado."));
@@ -812,7 +970,9 @@ void updateEspClient() {
     case ESP_CONNECT_WIFI:
       drainEspInput();
       Serial.println(F("[ESP-01] Conectando ao Wi-Fi..."));
-      snprintf_P(httpBuf, HTTP_BUF_SIZE, PSTR("AT+CWJAP=\"%s\",\"%s\""), WIFI_SSID, WIFI_PASS);
+      Serial.print(F("[ESP-01] Rede: "));
+      Serial.println(netCfg.ssid);
+      buildCwjapCommand();
       espSerial.println(httpBuf);
       enterEspState(ESP_WAIT_CONNECT_WIFI);
       break;
@@ -836,7 +996,7 @@ void updateEspClient() {
         break;
       }
       drainEspInput();
-      snprintf_P(httpBuf, HTTP_BUF_SIZE, PSTR("AT+CIPSTART=\"TCP\",\"%s\",%u"), API_HOST, API_PORT);
+      snprintf_P(httpBuf, HTTP_BUF_SIZE, PSTR("AT+CIPSTART=\"TCP\",\"%s\",%u"), netCfg.host, API_PORT);
       espSerial.println(httpBuf);
       enterEspState(ESP_WAIT_TCP_START);
       break;
@@ -937,7 +1097,10 @@ void setup() {
     curtainState = STATE_STOPPED;
   }
 
+  loadNetConfig();
+
   Serial.println(F("\n=== CORTINA AUTOMATIZADA - FIRMWARE PRONTO ==="));
+  printNetConfig();
   if (initEsp01()) {
     Serial.println(F("[ESP-01] Modulo detectado! Iniciando conexao Wi-Fi..."));
     enterEspState(ESP_SET_CIPMUX);
