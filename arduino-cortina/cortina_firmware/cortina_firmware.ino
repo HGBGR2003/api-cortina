@@ -51,6 +51,18 @@ struct NetConfig {
   char    host[40];
 };
 
+// Tempo maximo de giro do motor (protecao caso o fim de curso nao seja acionado).
+// Padrao abaixo; pode ser trocado pelo comando TEMPO <segundos> (fica salvo na EEPROM).
+const uint16_t DEFAULT_MOTOR_MAX_RUN_S = 30;
+const uint16_t MOTOR_MAX_RUN_LIMIT_S   = 600;
+const uint8_t  MOTOR_CFG_MAGIC         = 'T';
+const int      MOTOR_CFG_ADDRESS       = 200;
+
+struct MotorConfig {
+  uint8_t  magic;
+  uint16_t maxRunS;
+};
+
 const unsigned long SYNC_INTERVAL_MS     = 3000UL;
 const unsigned long ESP_BOOT_PROBE_MS    = 800UL;
 const unsigned long ESP_CMD_TIMEOUT_MS   = 2500UL;
@@ -118,7 +130,7 @@ Stepper stepperMotor(MOTOR_STEPS_PER_REV, PIN_MOTOR_IN1, PIN_MOTOR_IN3, PIN_MOTO
 SoftwareSerial espSerial(PIN_ESP_RX, PIN_ESP_TX);
 
 CurtainState  curtainState   = STATE_STOPPED;
-OperationMode operationMode  = MODE_AUTO;
+OperationMode operationMode  = MODE_MANUAL;  // liga parado; AUTO so por comando
 AutoRule      autoRule       = RULE_STANDARD;
 TargetAction  targetAction   = TARGET_STOP;
 int           lightThreshold = DEFAULT_LIGHT_THRESHOLD;
@@ -133,6 +145,10 @@ unsigned long  lightStateStartMs   = 0UL;
 unsigned long  lastLdrSampleMs     = 0UL;
 
 unsigned long lastStepMicros = 0UL;
+
+uint16_t      motorMaxRunS  = DEFAULT_MOTOR_MAX_RUN_S;  // 0 = sem limite
+unsigned long motorStartMs  = 0UL;
+int8_t        motorBlockDir = 0;  // direcao bloqueada apos estourar o tempo (0 = nenhuma)
 
 char    usbRxBuf[USB_RX_BUF_SIZE];
 uint8_t usbRxLen = 0;
@@ -180,6 +196,8 @@ void printNetConfig();
 bool handleNetCommand(char* line);
 void reconnectWifi();
 void buildCwjapCommand();
+void loadMotorConfig();
+void saveMotorConfig();
 
 void disableMotorCoils() {
   digitalWrite(PIN_MOTOR_IN1, LOW);
@@ -212,6 +230,7 @@ void setCurtainState(CurtainState newState) {
     curtainState = newState;
     if (isMotorMoving()) {
       lastStepMicros = micros() - STEP_INTERVAL_US;
+      motorStartMs   = millis();
     }
     Serial.print(F("[MOTOR] Estado -> "));
     Serial.println(stateToStr(curtainState));
@@ -231,6 +250,16 @@ void updateMotor() {
   if (curtainState == STATE_CLOSING && limitCloseTriggered) {
     setCurtainState(STATE_CLOSED);
     targetAction = TARGET_STOP;
+    return;
+  }
+
+  if (motorMaxRunS > 0 && (unsigned long)(millis() - motorStartMs) >= (unsigned long)motorMaxRunS * 1000UL) {
+    motorBlockDir = (curtainState == STATE_OPENING) ? STEP_DIR_OPEN : STEP_DIR_CLOSE;
+    setCurtainState(STATE_STOPPED);
+    Serial.print(F("[MOTOR] ATENCAO: "));
+    Serial.print(motorMaxRunS);
+    Serial.println(F(" s sem acionar o fim de curso. Motor parado por seguranca."));
+    Serial.println(F("[MOTOR] Confira o fim de curso. Para mover de novo, envie um novo comando (ou TEMPO <s>)."));
     return;
   }
 
@@ -298,7 +327,8 @@ void requestOpen() {
   if (limitOpenTriggered) {
     setCurtainState(STATE_OPENED);
     targetAction = TARGET_STOP;
-  } else {
+    if (motorBlockDir == STEP_DIR_OPEN) motorBlockDir = 0;
+  } else if (motorBlockDir != STEP_DIR_OPEN) {
     setCurtainState(STATE_OPENING);
   }
 }
@@ -307,7 +337,8 @@ void requestClose() {
   if (limitCloseTriggered) {
     setCurtainState(STATE_CLOSED);
     targetAction = TARGET_STOP;
-  } else {
+    if (motorBlockDir == STEP_DIR_CLOSE) motorBlockDir = 0;
+  } else if (motorBlockDir != STEP_DIR_CLOSE) {
     setCurtainState(STATE_CLOSING);
   }
 }
@@ -450,6 +481,11 @@ bool parseCommand(const char* line) {
                            (newRule != autoRule) ||
                            (newThresh != lightThreshold);
 
+  // Qualquer comando novo vindo da pagina libera o bloqueio de tempo maximo.
+  if (autoConfigChanged || newMode != operationMode || newTarget != targetAction) {
+    motorBlockDir = 0;
+  }
+
   operationMode  = newMode;
   autoRule       = newRule;
   targetAction   = newTarget;
@@ -509,6 +545,14 @@ void printStatus() {
   } else {
     Serial.println(F("CONECTANDO..."));
   }
+  Serial.print(F("Tempo maximo   : "));
+  if (motorMaxRunS == 0) {
+    Serial.print(F("sem limite"));
+  } else {
+    Serial.print(motorMaxRunS);
+    Serial.print(F(" s"));
+  }
+  Serial.println(motorBlockDir != 0 ? F(" (ESTOUROU - aguardando novo comando)") : F(""));
   Serial.print(F("Rede / API     : "));
   Serial.print(netCfg.ssid);
   Serial.print(F(" / "));
@@ -521,6 +565,7 @@ void printStatus() {
 void printHelp() {
   Serial.println(F("Comandos de bancada: ABRIR | FECHAR | PARAR | AUTO | INVERTER | STATUS | HELP"));
   Serial.println(F("Comandos de rede   : REDE <nome> | SENHA <senha> | HOST <ip> | CONFIG | CONECTAR"));
+  Serial.println(F("Seguranca do motor : TEMPO <segundos> (0 = sem limite, max 600)"));
   Serial.println(F("Protocolo compacto : CMD:M=<A|M>,R=<S|I>,T=<O|C|S>,TH=<0-1023>"));
 }
 
@@ -535,6 +580,21 @@ void loadNetConfig() {
   netCfg.ssid[sizeof(netCfg.ssid) - 1] = '\0';
   netCfg.pass[sizeof(netCfg.pass) - 1] = '\0';
   netCfg.host[sizeof(netCfg.host) - 1] = '\0';
+}
+
+void loadMotorConfig() {
+  MotorConfig mc;
+  EEPROM.get(MOTOR_CFG_ADDRESS, mc);
+  if (mc.magic == MOTOR_CFG_MAGIC && mc.maxRunS <= MOTOR_MAX_RUN_LIMIT_S) {
+    motorMaxRunS = mc.maxRunS;
+  } else {
+    motorMaxRunS = DEFAULT_MOTOR_MAX_RUN_S;
+  }
+}
+
+void saveMotorConfig() {
+  MotorConfig mc = { MOTOR_CFG_MAGIC, motorMaxRunS };
+  EEPROM.put(MOTOR_CFG_ADDRESS, mc);
 }
 
 void saveNetConfig() {
@@ -657,6 +717,35 @@ void processUsbLine(char* line) {
 
   if (handleNetCommand(line)) {
     return;
+  }
+
+  if (strncasecmp_P(line, PSTR("TEMPO"), 5) == 0 && (line[5] == ' ' || line[5] == '\0')) {
+    const char* v = line + 5;
+    while (*v == ' ') v++;
+    char* end = nullptr;
+    long s = strtol(v, &end, 10);
+    if (*v == '\0' || *end != '\0' || s < 0 || s > (long)MOTOR_MAX_RUN_LIMIT_S) {
+      Serial.println(F("[MOTOR] Use: TEMPO <segundos>  (0 = sem limite, max 600)"));
+      return;
+    }
+    motorMaxRunS  = (uint16_t)s;
+    motorBlockDir = 0;
+    saveMotorConfig();
+    Serial.print(F("[MOTOR] Tempo maximo salvo: "));
+    if (motorMaxRunS == 0) {
+      Serial.println(F("sem limite"));
+    } else {
+      Serial.print(motorMaxRunS);
+      Serial.println(F(" s"));
+    }
+    return;
+  }
+
+  // Comandos de movimento/modo da bancada liberam o bloqueio de tempo maximo.
+  if (strcasecmp_P(line, PSTR("ABRIR")) == 0 || strcasecmp_P(line, PSTR("FECHAR")) == 0 ||
+      strcasecmp_P(line, PSTR("PARAR")) == 0 || strcasecmp_P(line, PSTR("AUTO")) == 0 ||
+      strcasecmp_P(line, PSTR("INVERTER")) == 0) {
+    motorBlockDir = 0;
   }
 
   if (strstr_P(line, PSTR("CMD:")) != nullptr) {
@@ -1098,6 +1187,7 @@ void setup() {
   }
 
   loadNetConfig();
+  loadMotorConfig();
 
   Serial.println(F("\n=== CORTINA AUTOMATIZADA - FIRMWARE PRONTO ==="));
   printNetConfig();
