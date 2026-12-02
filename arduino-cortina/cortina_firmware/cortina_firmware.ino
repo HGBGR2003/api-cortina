@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <EEPROM.h>
 #include <Stepper.h>
 #include <SoftwareSerial.h>
 #include <avr/pgmspace.h>
@@ -31,11 +32,36 @@ const int           LIGHT_HYSTERESIS_MARGIN = 30;
 const unsigned long LIGHT_DEBOUNCE_MS       = 3000UL;
 const unsigned long LDR_SAMPLE_INTERVAL_MS  = 50UL;
 
-const char     WIFI_SSID[]  = "SUA_REDE_WIFI";
-const char     WIFI_PASS[]  = "SUA_SENHA_WIFI";
-const char     API_HOST[]   = "192.168.1.100";
+// Valores padrao de rede. Sao usados so enquanto nada foi salvo pelos
+// comandos REDE / SENHA / HOST do Monitor Serial (ficam gravados na EEPROM).
+const char     DEFAULT_WIFI_SSID[] PROGMEM = "SUA_REDE_WIFI";
+const char     DEFAULT_WIFI_PASS[] PROGMEM = "SUA_SENHA_WIFI";
+const char     DEFAULT_API_HOST[]  PROGMEM = "192.168.1.100";
 const uint16_t API_PORT     = 8080;
 const char     AUTH_TOKEN[] = "cortina-secret-token-2025";
+
+const uint8_t NET_CFG_MAGIC0  = 'C';
+const uint8_t NET_CFG_MAGIC1  = '1';
+const int     NET_CFG_ADDRESS = 0;
+
+struct NetConfig {
+  uint8_t magic[2];
+  char    ssid[33];
+  char    pass[64];
+  char    host[40];
+};
+
+// Tempo maximo de giro do motor (protecao caso o fim de curso nao seja acionado).
+// Padrao abaixo; pode ser trocado pelo comando TEMPO <segundos> (fica salvo na EEPROM).
+const uint16_t DEFAULT_MOTOR_MAX_RUN_S = 30;
+const uint16_t MOTOR_MAX_RUN_LIMIT_S   = 600;
+const uint8_t  MOTOR_CFG_MAGIC         = 'T';
+const int      MOTOR_CFG_ADDRESS       = 200;
+
+struct MotorConfig {
+  uint8_t  magic;
+  uint16_t maxRunS;
+};
 
 const unsigned long SYNC_INTERVAL_MS     = 3000UL;
 const unsigned long ESP_BOOT_PROBE_MS    = 800UL;
@@ -104,7 +130,7 @@ Stepper stepperMotor(MOTOR_STEPS_PER_REV, PIN_MOTOR_IN1, PIN_MOTOR_IN3, PIN_MOTO
 SoftwareSerial espSerial(PIN_ESP_RX, PIN_ESP_TX);
 
 CurtainState  curtainState   = STATE_STOPPED;
-OperationMode operationMode  = MODE_AUTO;
+OperationMode operationMode  = MODE_MANUAL;  // liga parado; AUTO so por comando
 AutoRule      autoRule       = RULE_STANDARD;
 TargetAction  targetAction   = TARGET_STOP;
 int           lightThreshold = DEFAULT_LIGHT_THRESHOLD;
@@ -120,6 +146,10 @@ unsigned long  lastLdrSampleMs     = 0UL;
 
 unsigned long lastStepMicros = 0UL;
 
+uint16_t      motorMaxRunS  = DEFAULT_MOTOR_MAX_RUN_S;  // 0 = sem limite
+unsigned long motorStartMs  = 0UL;
+int8_t        motorBlockDir = 0;  // direcao bloqueada apos estourar o tempo (0 = nenhuma)
+
 char    usbRxBuf[USB_RX_BUF_SIZE];
 uint8_t usbRxLen = 0;
 
@@ -132,6 +162,9 @@ unsigned long espLastByteMs        = 0UL;
 unsigned long lastSyncMs           = 0UL;
 bool          espWifiHasAp         = false;
 bool          espBackoffAfterClose = false;
+
+NetConfig netCfg;
+bool      netCfgFromEeprom = false;
 
 void disableMotorCoils();
 void setCurtainState(CurtainState newState);
@@ -157,6 +190,14 @@ void buildHttpSyncRequest();
 void handleEspLine(const char* line);
 void pollEspSerialNonBlocking();
 void updateEspClient();
+void loadNetConfig();
+void saveNetConfig();
+void printNetConfig();
+bool handleNetCommand(char* line);
+void reconnectWifi();
+void buildCwjapCommand();
+void loadMotorConfig();
+void saveMotorConfig();
 
 void disableMotorCoils() {
   digitalWrite(PIN_MOTOR_IN1, LOW);
@@ -189,6 +230,7 @@ void setCurtainState(CurtainState newState) {
     curtainState = newState;
     if (isMotorMoving()) {
       lastStepMicros = micros() - STEP_INTERVAL_US;
+      motorStartMs   = millis();
     }
     Serial.print(F("[MOTOR] Estado -> "));
     Serial.println(stateToStr(curtainState));
@@ -208,6 +250,16 @@ void updateMotor() {
   if (curtainState == STATE_CLOSING && limitCloseTriggered) {
     setCurtainState(STATE_CLOSED);
     targetAction = TARGET_STOP;
+    return;
+  }
+
+  if (motorMaxRunS > 0 && (unsigned long)(millis() - motorStartMs) >= (unsigned long)motorMaxRunS * 1000UL) {
+    motorBlockDir = (curtainState == STATE_OPENING) ? STEP_DIR_OPEN : STEP_DIR_CLOSE;
+    setCurtainState(STATE_STOPPED);
+    Serial.print(F("[MOTOR] ATENCAO: "));
+    Serial.print(motorMaxRunS);
+    Serial.println(F(" s sem acionar o fim de curso. Motor parado por seguranca."));
+    Serial.println(F("[MOTOR] Confira o fim de curso. Para mover de novo, envie um novo comando (ou TEMPO <s>)."));
     return;
   }
 
@@ -275,7 +327,8 @@ void requestOpen() {
   if (limitOpenTriggered) {
     setCurtainState(STATE_OPENED);
     targetAction = TARGET_STOP;
-  } else {
+    if (motorBlockDir == STEP_DIR_OPEN) motorBlockDir = 0;
+  } else if (motorBlockDir != STEP_DIR_OPEN) {
     setCurtainState(STATE_OPENING);
   }
 }
@@ -284,7 +337,8 @@ void requestClose() {
   if (limitCloseTriggered) {
     setCurtainState(STATE_CLOSED);
     targetAction = TARGET_STOP;
-  } else {
+    if (motorBlockDir == STEP_DIR_CLOSE) motorBlockDir = 0;
+  } else if (motorBlockDir != STEP_DIR_CLOSE) {
     setCurtainState(STATE_CLOSING);
   }
 }
@@ -427,6 +481,11 @@ bool parseCommand(const char* line) {
                            (newRule != autoRule) ||
                            (newThresh != lightThreshold);
 
+  // Qualquer comando novo vindo da pagina libera o bloqueio de tempo maximo.
+  if (autoConfigChanged || newMode != operationMode || newTarget != targetAction) {
+    motorBlockDir = 0;
+  }
+
   operationMode  = newMode;
   autoRule       = newRule;
   targetAction   = newTarget;
@@ -486,12 +545,162 @@ void printStatus() {
   } else {
     Serial.println(F("CONECTANDO..."));
   }
+  Serial.print(F("Tempo maximo   : "));
+  if (motorMaxRunS == 0) {
+    Serial.print(F("sem limite"));
+  } else {
+    Serial.print(motorMaxRunS);
+    Serial.print(F(" s"));
+  }
+  Serial.println(motorBlockDir != 0 ? F(" (ESTOUROU - aguardando novo comando)") : F(""));
+  Serial.print(F("Rede / API     : "));
+  Serial.print(netCfg.ssid);
+  Serial.print(F(" / "));
+  Serial.print(netCfg.host);
+  Serial.print(':');
+  Serial.println(API_PORT);
   Serial.println(F("------------------------------------"));
 }
 
 void printHelp() {
   Serial.println(F("Comandos de bancada: ABRIR | FECHAR | PARAR | AUTO | INVERTER | STATUS | HELP"));
+  Serial.println(F("Comandos de rede   : REDE <nome> | SENHA <senha> | HOST <ip> | CONFIG | CONECTAR"));
+  Serial.println(F("Seguranca do motor : TEMPO <segundos> (0 = sem limite, max 600)"));
   Serial.println(F("Protocolo compacto : CMD:M=<A|M>,R=<S|I>,T=<O|C|S>,TH=<0-1023>"));
+}
+
+void loadNetConfig() {
+  EEPROM.get(NET_CFG_ADDRESS, netCfg);
+  netCfgFromEeprom = (netCfg.magic[0] == NET_CFG_MAGIC0 && netCfg.magic[1] == NET_CFG_MAGIC1);
+  if (!netCfgFromEeprom) {
+    strncpy_P(netCfg.ssid, DEFAULT_WIFI_SSID, sizeof(netCfg.ssid));
+    strncpy_P(netCfg.pass, DEFAULT_WIFI_PASS, sizeof(netCfg.pass));
+    strncpy_P(netCfg.host, DEFAULT_API_HOST, sizeof(netCfg.host));
+  }
+  netCfg.ssid[sizeof(netCfg.ssid) - 1] = '\0';
+  netCfg.pass[sizeof(netCfg.pass) - 1] = '\0';
+  netCfg.host[sizeof(netCfg.host) - 1] = '\0';
+}
+
+void loadMotorConfig() {
+  MotorConfig mc;
+  EEPROM.get(MOTOR_CFG_ADDRESS, mc);
+  if (mc.magic == MOTOR_CFG_MAGIC && mc.maxRunS <= MOTOR_MAX_RUN_LIMIT_S) {
+    motorMaxRunS = mc.maxRunS;
+  } else {
+    motorMaxRunS = DEFAULT_MOTOR_MAX_RUN_S;
+  }
+}
+
+void saveMotorConfig() {
+  MotorConfig mc = { MOTOR_CFG_MAGIC, motorMaxRunS };
+  EEPROM.put(MOTOR_CFG_ADDRESS, mc);
+}
+
+void saveNetConfig() {
+  netCfg.magic[0] = NET_CFG_MAGIC0;
+  netCfg.magic[1] = NET_CFG_MAGIC1;
+  EEPROM.put(NET_CFG_ADDRESS, netCfg);
+  netCfgFromEeprom = true;
+}
+
+void printNetConfig() {
+  Serial.println(F("---------- CONFIG DE REDE ----------"));
+  Serial.print(F("Rede (REDE)    : "));
+  Serial.println(netCfg.ssid);
+  Serial.print(F("Senha (SENHA)  : "));
+  Serial.print(strlen(netCfg.pass));
+  Serial.println(F(" caracteres (oculta)"));
+  Serial.print(F("API (HOST)     : "));
+  Serial.print(netCfg.host);
+  Serial.print(':');
+  Serial.println(API_PORT);
+  Serial.print(F("Origem         : "));
+  Serial.println(netCfgFromEeprom ? F("salva na EEPROM") : F("padrao do codigo"));
+  Serial.println(F("------------------------------------"));
+}
+
+// Comandos REDE / SENHA / HOST / CONFIG / CONECTAR. Retorna true se tratou a linha.
+bool handleNetCommand(char* line) {
+  char*   field   = nullptr;
+  uint8_t maxLen  = 0;
+  uint8_t skip    = 0;
+
+  if (strncasecmp_P(line, PSTR("REDE"), 4) == 0 && (line[4] == ' ' || line[4] == '\0')) {
+    field = netCfg.ssid;  maxLen = sizeof(netCfg.ssid) - 1;  skip = 4;
+  } else if (strncasecmp_P(line, PSTR("SENHA"), 5) == 0 && (line[5] == ' ' || line[5] == '\0')) {
+    field = netCfg.pass;  maxLen = sizeof(netCfg.pass) - 1;  skip = 5;
+  } else if (strncasecmp_P(line, PSTR("HOST"), 4) == 0 && (line[4] == ' ' || line[4] == '\0')) {
+    field = netCfg.host;  maxLen = sizeof(netCfg.host) - 1;  skip = 4;
+  } else if (strcasecmp_P(line, PSTR("CONFIG")) == 0) {
+    printNetConfig();
+    return true;
+  } else if (strcasecmp_P(line, PSTR("CONECTAR")) == 0) {
+    reconnectWifi();
+    return true;
+  } else {
+    return false;
+  }
+
+  const char* value = line + skip;
+  if (*value == ' ') {
+    value++;
+  }
+  size_t len = strlen(value);
+  bool emptyAllowed = (field == netCfg.pass);  // rede aberta = senha vazia
+  if ((len == 0 && !emptyAllowed) || len > maxLen) {
+    Serial.print(F("[REDE] Valor invalido. Tamanho maximo: "));
+    Serial.print(maxLen);
+    Serial.println(F(" caracteres."));
+    return true;
+  }
+
+  strcpy(field, value);
+  saveNetConfig();
+  printNetConfig();
+  if (field == netCfg.host) {
+    Serial.println(F("[REDE] HOST salvo. Vale a partir da proxima sincronizacao."));
+  } else {
+    Serial.println(F("[REDE] Salvo. Envie CONECTAR para usar a nova rede."));
+  }
+  return true;
+}
+
+void reconnectWifi() {
+  if (espState == ESP_DISABLED) {
+    Serial.println(F("[ESP-01] Procurando o modulo..."));
+    if (!initEsp01()) {
+      Serial.println(F("[ESP-01] Modulo nao respondeu ao AT."));
+      return;
+    }
+    Serial.println(F("[ESP-01] Modulo detectado!"));
+  } else {
+    drainEspInput();
+    espSerial.println(F("AT+CIPCLOSE"));
+    waitEspResponseBlockingInit("OK", 500UL);
+    drainEspInput();
+  }
+  enterEspState(ESP_CONNECT_WIFI);
+}
+
+// Monta AT+CWJAP="rede","senha" em httpBuf, escapando " , e \ como o firmware AT exige.
+void buildCwjapCommand() {
+  const char* parts[2] = { netCfg.ssid, netCfg.pass };
+  size_t pos = strlcpy_P(httpBuf, PSTR("AT+CWJAP=\""), HTTP_BUF_SIZE);
+  for (uint8_t i = 0; i < 2; i++) {
+    for (const char* s = parts[i]; *s != '\0' && pos < HTTP_BUF_SIZE - 4; s++) {
+      if (*s == '"' || *s == ',' || *s == '\\') {
+        httpBuf[pos++] = '\\';
+      }
+      httpBuf[pos++] = *s;
+    }
+    httpBuf[pos++] = '"';
+    if (i == 0) {
+      httpBuf[pos++] = ',';
+      httpBuf[pos++] = '"';
+    }
+  }
+  httpBuf[pos] = '\0';
 }
 
 void processUsbLine(char* line) {
@@ -504,6 +713,39 @@ void processUsbLine(char* line) {
   }
   if (len == 0) {
     return;
+  }
+
+  if (handleNetCommand(line)) {
+    return;
+  }
+
+  if (strncasecmp_P(line, PSTR("TEMPO"), 5) == 0 && (line[5] == ' ' || line[5] == '\0')) {
+    const char* v = line + 5;
+    while (*v == ' ') v++;
+    char* end = nullptr;
+    long s = strtol(v, &end, 10);
+    if (*v == '\0' || *end != '\0' || s < 0 || s > (long)MOTOR_MAX_RUN_LIMIT_S) {
+      Serial.println(F("[MOTOR] Use: TEMPO <segundos>  (0 = sem limite, max 600)"));
+      return;
+    }
+    motorMaxRunS  = (uint16_t)s;
+    motorBlockDir = 0;
+    saveMotorConfig();
+    Serial.print(F("[MOTOR] Tempo maximo salvo: "));
+    if (motorMaxRunS == 0) {
+      Serial.println(F("sem limite"));
+    } else {
+      Serial.print(motorMaxRunS);
+      Serial.println(F(" s"));
+    }
+    return;
+  }
+
+  // Comandos de movimento/modo da bancada liberam o bloqueio de tempo maximo.
+  if (strcasecmp_P(line, PSTR("ABRIR")) == 0 || strcasecmp_P(line, PSTR("FECHAR")) == 0 ||
+      strcasecmp_P(line, PSTR("PARAR")) == 0 || strcasecmp_P(line, PSTR("AUTO")) == 0 ||
+      strcasecmp_P(line, PSTR("INVERTER")) == 0) {
+    motorBlockDir = 0;
   }
 
   if (strstr_P(line, PSTR("CMD:")) != nullptr) {
@@ -653,7 +895,7 @@ void buildHttpSyncRequest() {
     lo,
     lc,
     stStr,
-    API_HOST,
+    netCfg.host,
     API_PORT,
     AUTH_TOKEN
   );
@@ -667,8 +909,13 @@ void handleEspLine(const char* line) {
       enterEspState(ESP_ERROR_BACKOFF);
     }
   } else if (espState == ESP_WAIT_CHECK_WIFI) {
-    if (strstr_P(line, PSTR("+CWJAP:")) != nullptr) {
-      espWifiHasAp = true;
+    const char* ap = strstr_P(line, PSTR("+CWJAP:\""));
+    if (ap != nullptr) {
+      // So considera conectado se for a rede configurada (o ESP lembra a rede anterior).
+      ap += 8;
+      const char* end = strchr(ap, '"');
+      size_t apLen = (end != nullptr) ? (size_t)(end - ap) : strlen(ap);
+      espWifiHasAp = (apLen == strlen(netCfg.ssid) && strncmp(ap, netCfg.ssid, apLen) == 0);
     } else if (strstr_P(line, PSTR("OK")) != nullptr) {
       if (espWifiHasAp) {
         Serial.println(F("[ESP-01] Wi-Fi ja conectado."));
@@ -812,7 +1059,9 @@ void updateEspClient() {
     case ESP_CONNECT_WIFI:
       drainEspInput();
       Serial.println(F("[ESP-01] Conectando ao Wi-Fi..."));
-      snprintf_P(httpBuf, HTTP_BUF_SIZE, PSTR("AT+CWJAP=\"%s\",\"%s\""), WIFI_SSID, WIFI_PASS);
+      Serial.print(F("[ESP-01] Rede: "));
+      Serial.println(netCfg.ssid);
+      buildCwjapCommand();
       espSerial.println(httpBuf);
       enterEspState(ESP_WAIT_CONNECT_WIFI);
       break;
@@ -836,7 +1085,7 @@ void updateEspClient() {
         break;
       }
       drainEspInput();
-      snprintf_P(httpBuf, HTTP_BUF_SIZE, PSTR("AT+CIPSTART=\"TCP\",\"%s\",%u"), API_HOST, API_PORT);
+      snprintf_P(httpBuf, HTTP_BUF_SIZE, PSTR("AT+CIPSTART=\"TCP\",\"%s\",%u"), netCfg.host, API_PORT);
       espSerial.println(httpBuf);
       enterEspState(ESP_WAIT_TCP_START);
       break;
@@ -937,7 +1186,11 @@ void setup() {
     curtainState = STATE_STOPPED;
   }
 
+  loadNetConfig();
+  loadMotorConfig();
+
   Serial.println(F("\n=== CORTINA AUTOMATIZADA - FIRMWARE PRONTO ==="));
+  printNetConfig();
   if (initEsp01()) {
     Serial.println(F("[ESP-01] Modulo detectado! Iniciando conexao Wi-Fi..."));
     enterEspState(ESP_SET_CIPMUX);

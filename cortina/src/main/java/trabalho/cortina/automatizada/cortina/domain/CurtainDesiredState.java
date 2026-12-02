@@ -7,7 +7,8 @@ public record CurtainDesiredState(
     int lightThreshold
 ) {
     public static CurtainDesiredState defaultState() {
-        return new CurtainDesiredState(CurtainMode.AUTO, CurtainAction.STOP, AutoRule.STANDARD, 700);
+        // Comeca parado em MANUAL por seguranca; o modo automatico so liga pela pagina.
+        return new CurtainDesiredState(CurtainMode.MANUAL, CurtainAction.STOP, AutoRule.STANDARD, 700);
     }
 
     public CurtainDesiredState withMode(CurtainMode newMode) {
