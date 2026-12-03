@@ -1,3 +1,6 @@
+import ControlCurtain from './ControlCurtain';
+import './control.css';
+import { getCurtainTarget, LDR_THRESHOLD, moveCurtain } from './curtainLogic';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Play,
@@ -7,26 +10,19 @@ import {
   Moon,
   Sunrise,
   Sunset,
-  Wifi,
-  ArrowUp,
-  ArrowDown,
-  Square,
   Zap,
   Hand,
-  Smartphone,
   Cpu,
   Clock,
 } from 'lucide-react';
 
 const MARKERS = [
-  { hour: 6.2, label: 'Amanhecer (Auto)', short: '06:12 Auto', icon: '☀️' },
-  { hour: 12.5, label: 'Meio-dia (Auto)', short: '12:30 Dia', icon: '🌤️' },
-  { hour: 15.0, label: 'Tarde (Manual / Filme)', short: '15:00 Filme', icon: '📱' },
-  { hour: 18.4, label: 'Anoitecer (Auto)', short: '18:24 Noite', icon: '🌙' },
-  { hour: 22.5, label: 'Noite (Manual / Lua)', short: '22:30 Lua', icon: '✨' },
+  { hour: 6.2, label: 'Amanhecer', short: '06:12 Amanhecer', icon: '☀️' },
+  { hour: 12.5, label: 'Meio-dia', short: '12:30 Dia', icon: '🌤️' },
+  { hour: 15.0, label: 'Tarde', short: '15:00 Filme', icon: '📱' },
+  { hour: 18.4, label: 'Anoitecer', short: '18:24 Noite', icon: '🌙' },
+  { hour: 22.5, label: 'Noite', short: '22:30 Lua', icon: '✨' },
 ];
-
-const LDR_THRESHOLD = 700;
 
 const clamp = (v, min = 0, max = 1) => Math.max(min, Math.min(max, v));
 
@@ -113,7 +109,7 @@ function Character({
   skinColor = '#f1c27d',
   isWalking = false,
   walkPhase = 0,
-  isSitting = false,
+  sitAmount = 0,
   facing = 1, 
   prop = null, 
   name = '',
@@ -125,20 +121,13 @@ function Character({
   return (
     <g transform={`translate(${x}, ${y + bob}) scale(${facing}, 1)`}>
       {}
-      {!isSitting && <ellipse cx="0" cy="72" rx="18" ry="5" fill="#000" opacity="0.25" />}
+      <ellipse cx="0" cy="72" rx="18" ry="5" fill="#000" opacity={0.25 * (1 - sitAmount)} />
 
       {}
-      {isSitting ? (
-        <g stroke={pantsColor} strokeWidth="9" strokeLinecap="round">
-          <path d="M -5 30 L 14 34 L 16 62" fill="none" />
-          <path d="M 5 30 L 22 34 L 24 62" fill="none" />
-        </g>
-      ) : (
-        <g stroke={pantsColor} strokeWidth="9" strokeLinecap="round">
-          <line x1="-4" y1="30" x2={-4 + legSwing} y2="68" />
-          <line x1="4" y1="30" x2={4 - legSwing} y2="68" />
-        </g>
-      )}
+      <g stroke={pantsColor} strokeWidth="9" strokeLinecap="round" fill="none">
+        <path d={`M -5 30 L ${lerp(-4, 14, sitAmount)} ${lerp(49, 34, sitAmount)} L ${lerp(-4 + legSwing, 16, sitAmount)} ${lerp(68, 62, sitAmount)}`} />
+        <path d={`M 5 30 L ${lerp(4, 22, sitAmount)} ${lerp(49, 34, sitAmount)} L ${lerp(4 - legSwing, 24, sitAmount)} ${lerp(68, 62, sitAmount)}`} />
+      </g>
 
       {}
       <line
@@ -222,16 +211,17 @@ export default function App() {
   const [speed, setSpeed] = useState(1); 
 
   
-  const [mode, setMode] = useState('AUTO'); 
+  const [mode, setMode] = useState('AUTO');
+  const [autoRule, setAutoRule] = useState('STANDARD'); 
   const [curtainPos, setCurtainPos] = useState(0); 
   const [targetPos, setTargetPos] = useState(0);
   const [motorState, setMotorState] = useState('CLOSED'); 
   const [wifiPulseTime, setWifiPulseTime] = useState(0); 
 
   const lastFrameRef = useRef(null);
-  const prevHourRef = useRef(5.5);
 
   const sky = useMemo(() => getSkyAndLight(timeHours), [timeHours]);
+  const activeTarget = getCurtainTarget(mode, autoRule, sky.ldrValue, targetPos);
 
   const triggerWifi = () => {
     setWifiPulseTime(Date.now());
@@ -250,15 +240,7 @@ export default function App() {
         }
 
         
-        setCurtainPos((prev) => {
-          if (targetPos === null) return prev;
-          const diff = targetPos - prev;
-          const step = dt * 42 * Math.max(1, speed * 0.45);
-          if (Math.abs(diff) <= step) {
-            return targetPos;
-          }
-          return prev + Math.sign(diff) * step;
-        });
+        setCurtainPos((prev) => moveCurtain(prev, activeTarget, dt, speed));
       }
       lastFrameRef.current = now;
       rafId = requestAnimationFrame(tick);
@@ -266,198 +248,85 @@ export default function App() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, speed, targetPos]);
+  }, [isPlaying, speed, activeTarget]);
 
   
   useEffect(() => {
-    if (targetPos === null) {
+    if (activeTarget === null) {
       setMotorState('STOPPED');
-    } else if (Math.abs(curtainPos - targetPos) < 0.5) {
+    } else if (Math.abs(curtainPos - activeTarget) < 0.5) {
       if (curtainPos >= 99) setMotorState('OPENED');
       else if (curtainPos <= 1) setMotorState('CLOSED');
       else setMotorState('STOPPED');
-    } else if (targetPos > curtainPos) {
+    } else if (activeTarget > curtainPos) {
       setMotorState('OPENING');
     } else {
       setMotorState('CLOSING');
     }
-  }, [curtainPos, targetPos]);
-
-  
-  useEffect(() => {
-    if (mode === 'AUTO') {
-      if (sky.ldrValue >= LDR_THRESHOLD) {
-        setTargetPos(100);
-      } else {
-        setTargetPos(0);
-      }
-    }
-  }, [mode, sky.ldrValue]);
-
-  
-  useEffect(() => {
-    const prev = prevHourRef.current;
-    const curr = timeHours;
-    prevHourRef.current = curr;
-
-    
-    if (Math.abs(curr - prev) > 1.0) return;
-
-    const crossed = (h) => prev < h && curr >= h;
-
-    
-    if (crossed(15.0)) {
-      setMode('MANUAL');
-      setTargetPos(0);
-      triggerWifi();
-    }
-    
-    if (crossed(17.5)) {
-      setMode('AUTO');
-      triggerWifi();
-    }
-    
-    if (crossed(22.5)) {
-      setMode('MANUAL');
-      setTargetPos(65);
-      triggerWifi();
-    }
-    
-    if (crossed(23.25)) {
-      setMode('MANUAL');
-      setTargetPos(0);
-      triggerWifi();
-    }
-    
-    if (crossed(0.15)) {
-      setMode('AUTO');
-    }
-  }, [timeHours]);
+  }, [curtainPos, activeTarget]);
 
   
   const handleManualCommand = (cmd) => {
     triggerWifi();
-    if (cmd === 'OPEN') {
-      setMode('MANUAL');
-      setTargetPos(100);
-    } else if (cmd === 'CLOSE') {
-      setMode('MANUAL');
-      setTargetPos(0);
-    } else if (cmd === 'STOP') {
-      setMode('MANUAL');
-      setTargetPos(null);
-    } else if (cmd === 'TOGGLE_MODE') {
-      setMode((m) => (m === 'AUTO' ? 'MANUAL' : 'AUTO'));
-    }
+    setMode('MANUAL');
+    setTargetPos(cmd === 'OPEN' ? 100 : cmd === 'CLOSE' ? 0 : null);
   };
 
-  
-  const jumpToHour = (h) => {
-    prevHourRef.current = h;
-    setTimeHours(h);
-    if (h >= 15.0 && h < 17.5) {
-      setMode('MANUAL');
-      setTargetPos(0);
-    } else if (h >= 22.5 && h < 23.25) {
-      setMode('MANUAL');
-      setTargetPos(65);
-    } else {
-      setMode('AUTO');
-    }
-  };
+  const jumpToHour = (h) => setTimeHours(Math.min(h, 23.999));
 
-  
-  
-  
   const isMovieTime = timeHours >= 15.0 && timeHours < 17.5;
   const isWifiActive = Date.now() - wifiPulseTime < 1400;
 
   
   const chars = useMemo(() => {
     const h = timeHours;
-    const walkPhase = h * 42;
-
-    
-    if (h >= 5.5 && h < 9.5) {
-      const lx = 260 + Math.sin((h - 5.5) * 1.4) * 150;
-      const lFacing = Math.cos((h - 5.5) * 1.4) >= 0 ? 1 : -1;
+    const lucasFrames = [
+      [5, -70, 0], [6.1, 405, 0], [6.3, 405, 1],
+      [9, 405, 1], [9.2, 405, 0], [10.1, 250, 0],
+      [11.5, 405, 0], [11.7, 405, 1],
+      [22.4, 405, 1], [22.6, 405, 0], [22.9, 330, 0],
+      [23.25, 330, 0], [23.95, -70, 0],
+    ];
+    const anaFrames = [
+      [5.2, -70, 0], [6.4, 470, 0], [6.6, 470, 1],
+      [12, 470, 1], [12.2, 470, 0], [13, 720, 0],
+      [14.2, 470, 0], [14.4, 470, 1],
+      [23.1, 470, 1], [23.25, 470, 0], [23.98, -70, 0],
+    ];
+    const characterAt = (frames, prop) => {
+      if (h < frames[0][0] || h >= frames[frames.length - 1][0]) return null;
+      const nextIndex = frames.findIndex((frame) => frame[0] > h);
+      const [start, end] = [frames[nextIndex - 1], frames[nextIndex]];
+      const progress = (h - start[0]) / (end[0] - start[0]);
+      const sitAmount = lerp(start[2], end[2], progress);
+      const moving = start[1] !== end[1];
       return {
-        lucas: { x: lx, y: 360, isWalking: true, walkPhase, facing: lFacing, prop: 'coffee' },
-        ana: { x: 465, y: 342, isSitting: true, facing: -1, prop: 'book' },
-        bubble:
-          h >= 6.2 && h < 8.5
-            ? { x: lx, y: 295, text: '☀️ LDR > 700: abrindo sozinha!' }
-            : null,
+        x: lerp(start[1], end[1], progress),
+        y: lerp(360, 342, sitAmount),
+        sitAmount,
+        isWalking: moving,
+        walkPhase: h * 42,
+        facing: moving ? (end[1] > start[1] ? 1 : -1) : 1,
+        prop,
       };
-    }
-
-    
-    if (h >= 9.5 && h < 14.9) {
-      const ax = 610 + Math.sin((h - 9.5) * 1.3) * 120;
-      const aFacing = Math.cos((h - 9.5) * 1.3) >= 0 ? 1 : -1;
-      return {
-        lucas: { x: 405, y: 342, isSitting: true, facing: 1, prop: 'book' },
-        ana: { x: ax, y: 360, isWalking: true, walkPhase, facing: aFacing, prop: 'coffee' },
-        bubble:
-          h >= 12.0 && h < 14.3
-            ? { x: 420, y: 280, text: '🌤️ Sala iluminada no modo automático' }
-            : null,
-      };
-    }
-
-    
-    if (h >= 14.9 && h < 17.6) {
-      return {
-        lucas: { x: 400, y: 342, isSitting: true, facing: 1, prop: 'phone' },
-        ana: { x: 470, y: 342, isSitting: true, facing: 1, prop: null },
-        bubble:
-          h < 17.3
-            ? { x: 400, y: 278, text: '📱 Fechando pelo app para ver filme' }
-            : { x: 400, y: 278, text: '📱 Filme acabou! Voltando ao AUTO' },
-      };
-    }
-
-    
-    if (h >= 17.6 && h < 22.4) {
-      return {
-        lucas: { x: 405, y: 342, isSitting: true, facing: 1, prop: 'book' },
-        ana: { x: 470, y: 342, isSitting: true, facing: -1, prop: 'coffee' },
-        bubble:
-          h >= 18.2 && h < 20.5
-            ? { x: 435, y: 278, text: '🌙 Anoiteceu: modo automático fechou' }
-            : null,
-      };
-    }
-
-    
-    if (h >= 22.4 && h < 23.6) {
-      return {
-        lucas: { x: 330, y: 360, isWalking: false, facing: 1, prop: 'phone' },
-        ana: { x: 470, y: 342, isSitting: true, facing: -1, prop: null },
-        bubble:
-          h < 23.2
-            ? { x: 330, y: 292, text: '📱 Abrindo pelo app para ver a lua' }
-            : { x: 330, y: 292, text: '📱 Fechando pelo app. Boa noite!' },
-      };
-    }
-
-    
+    };
     return {
-      lucas: null,
-      ana: null,
-      bubble: null,
+      lucas: characterAt(lucasFrames, h >= 22.6 && h < 23.25 ? 'phone' : null),
+      ana: characterAt(anaFrames, null),
     };
   }, [timeHours]);
 
-  
-  const sunAngle = clamp((timeHours - 6.0) / 12.5, 0, 1) * Math.PI;
-  const sunX = 270 + (1 - Math.cos(sunAngle)) * 180;
-  const sunY = 235 - Math.sin(sunAngle) * 145;
 
-  const moonProgress = timeHours >= 19 ? (timeHours - 19) / 10.5 : (timeHours + 5) / 10.5;
-  const moonAngle = clamp(moonProgress, 0, 1) * Math.PI;
+  const sunProgress = (timeHours - 5.5) / 13.5;
+  const sunAngle = sunProgress * Math.PI;
+  const sunX = 270 + (1 - Math.cos(sunAngle)) * 180;
+  const sunY = 315 - Math.sin(sunAngle) * 220;
+
+  const moonHour = timeHours < 18.5 ? timeHours + 24 : timeHours;
+  const moonProgress = (moonHour - 18.5) / 12;
+  const moonAngle = moonProgress * Math.PI;
   const moonX = 280 + (1 - Math.cos(moonAngle)) * 170;
-  const moonY = 225 - Math.sin(moonAngle) * 125;
+  const moonY = 315 - Math.sin(moonAngle) * 210;
 
   const isNight = sky.sunFactor < 0.15;
   const lampOn = isNight || (curtainPos < 25 && !isMovieTime);
@@ -486,17 +355,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-sky-500/30">
-      <style>{`
-        @keyframes wifiRing {
-          0% { transform: scale(0.7); opacity: 0.95; }
-          100% { transform: scale(1.7); opacity: 0; }
-        }
-        .wifi-ring {
-          transform-origin: center;
-          animation: wifiRing 0.9s ease-out infinite;
-        }
-      `}</style>
-
       {}
       <header className="border-b border-slate-800/80 bg-slate-900/80 backdrop-blur px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
@@ -596,7 +454,7 @@ export default function App() {
                 )}
 
                 {}
-                {sky.sunFactor > 0 && (
+                {sunProgress >= 0 && sunProgress <= 1 && (
                   <g transform={`translate(${sunX}, ${sunY})`}>
                     <circle r="34" fill="#fef08a" opacity="0.25" />
                     <circle r="20" fill="#fde047" />
@@ -604,21 +462,20 @@ export default function App() {
                 )}
 
                 {}
-                {isNight && (
+                {moonProgress >= 0 && moonProgress <= 1 && (
                   <g transform={`translate(${moonX}, ${moonY})`}>
-                    <circle r="18" fill="#e2e8f0" />
-                    <circle cx="7" cy="-4" r="15" fill={sky.skyTop} />
+                    <path d="M 4 -17 A 18 18 0 1 0 4 17 A 15 15 0 0 1 4 -17 Z" fill="#e2e8f0" />
                   </g>
                 )}
 
                 {}
                 <g opacity={0.3 + sky.sunFactor * 0.55} fill="#ffffff">
-                  <g transform={`translate(${240 + ((timeHours * 38) % 520) - 60}, 125)`}>
+                  <g transform={`translate(${180 + ((timeHours * (520 / 12)) % 520)}, 125)`}>
                     <ellipse cx="0" cy="0" rx="28" ry="11" />
                     <ellipse cx="18" cy="-6" rx="20" ry="10" />
                     <ellipse cx="-16" cy="-4" rx="16" ry="8" />
                   </g>
-                  <g transform={`translate(${240 + ((timeHours * 24 + 220) % 520) - 60}, 165)`}>
+                  <g transform={`translate(${180 + ((timeHours * (520 / 24) + 220) % 520)}, 165)`}>
                     <ellipse cx="0" cy="0" rx="24" ry="9" />
                     <ellipse cx="15" cy="-5" rx="16" ry="8" />
                   </g>
@@ -706,13 +563,6 @@ export default function App() {
                 {}
                 <circle cx="46" cy="25" r="3.5" fill={isWifiActive ? '#38bdf8' : '#1e3a8a'} />
 
-                {}
-                {isWifiActive && (
-                  <g transform="translate(33, -6)">
-                    <circle r="14" fill="none" stroke="#38bdf8" strokeWidth="2" className="wifi-ring" />
-                    <circle r="22" fill="none" stroke="#7dd3fc" strokeWidth="1.5" className="wifi-ring" />
-                  </g>
-                )}
               </g>
 
               {}
@@ -856,31 +706,7 @@ export default function App() {
               />
 
               {}
-              {chars.bubble && (
-                <g transform={`translate(${clamp(chars.bubble.x, 160, 740)}, ${chars.bubble.y})`}>
-                  <rect
-                    x="-132"
-                    y="-22"
-                    width="264"
-                    height="32"
-                    rx="16"
-                    fill="#0f172a"
-                    fillOpacity="0.92"
-                    stroke="#38bdf8"
-                    strokeWidth="1.5"
-                  />
-                  <text
-                    x="0"
-                    y="-2"
-                    textAnchor="middle"
-                    fill="#f8fafc"
-                    fontSize="12"
-                    fontWeight="700"
-                  >
-                    {chars.bubble.text}
-                  </text>
-                </g>
-              )}
+
             </svg>
           </div>
 
@@ -984,153 +810,36 @@ export default function App() {
         </div>
 
         {}
-        <aside className="lg:col-span-4 bg-slate-900 border border-slate-800 rounded-3xl p-5 flex flex-col gap-4 shadow-xl">
-          {}
-          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-indigo-500/15 border border-indigo-500/40 flex items-center justify-center text-indigo-400">
-                <Smartphone className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="text-sm font-bold text-white">App Cortina Smart</h2>
-                <p className="text-[11px] text-slate-400">Controle Wi-Fi · ESP-01</p>
-              </div>
-            </div>
-            <Wifi
-              className={`w-5 h-5 transition ${
-                isWifiActive ? 'text-sky-400 scale-110' : 'text-emerald-400'
-              }`}
-            />
+        <aside className="real-control lg:col-span-4" aria-label="Controle simulado da cortina">
+          <div className="real-header"><span>🪟</span><h2>Controle da Cortina</h2></div>
+          <div className="real-status"><span /> Simulação</div>
+          <div className="real-card real-curtain-card">
+            <ControlCurtain position={curtainPos} />
+            <div>Cortina: <strong>{({ OPENING: 'Abrindo', CLOSING: 'Fechando', OPENED: 'Aberta', CLOSED: 'Fechada', STOPPED: 'Parada' })[motorState]}</strong></div>
           </div>
-
-          {}
-          <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-4">
-            <div className="flex items-center justify-between text-xs text-slate-400 mb-1.5">
-              <span>Posição da Cortina</span>
-              <span className="font-mono font-bold text-white text-sm">
-                {Math.round(curtainPos)}%
-              </span>
-            </div>
-            <div className="h-2.5 bg-slate-800 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-indigo-500 to-sky-400 transition-[width] duration-75"
-                style={{ width: `${curtainPos}%` }}
-              />
-            </div>
-            <div className="flex items-center justify-between mt-3 text-xs">
-              <span className="text-slate-400">Estado do Motor:</span>
-              <span className="font-mono font-bold px-2 py-0.5 rounded bg-slate-800 text-sky-300">
-                {motorState}
-              </span>
-            </div>
+          <div className="real-actions">
+            <button onClick={() => handleManualCommand('OPEN')}><span className="real-action-icon">&#x25B6;&#xFE0E;&#x25B6;&#xFE0E;</span> Abrir</button>
+            <button onClick={() => handleManualCommand('CLOSE')}><span className="real-action-icon">&#x25C0;&#xFE0E;&#x25C0;&#xFE0E;</span> Fechar</button>
           </div>
-
-          {}
-          <div className="grid grid-cols-3 gap-2">
-            <button
-              onClick={() => handleManualCommand('OPEN')}
-              className="flex flex-col items-center justify-center gap-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition cursor-pointer shadow-md"
-            >
-              <ArrowUp className="w-4 h-4" />
-              ABRIR
-            </button>
-            <button
-              onClick={() => handleManualCommand('STOP')}
-              className="flex flex-col items-center justify-center gap-1 py-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition cursor-pointer shadow-md"
-            >
-              <Square className="w-3.5 h-3.5" />
-              PARAR
-            </button>
-            <button
-              onClick={() => handleManualCommand('CLOSE')}
-              className="flex flex-col items-center justify-center gap-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition cursor-pointer shadow-md"
-            >
-              <ArrowDown className="w-4 h-4" />
-              FECHAR
-            </button>
+          <div className="real-stop"><button onClick={() => handleManualCommand('STOP')}>&#x23F9;&#xFE0E; Parar</button></div>
+          <div className="real-card real-mode">
+            <div><strong>Modo automático</strong><small>Controla a cortina automaticamente.</small></div>
+            <label className="real-toggle"><input type="checkbox" checked={mode === 'AUTO'} onChange={(e) => { triggerWifi(); if (!e.target.checked) setTargetPos(null); setMode(e.target.checked ? 'AUTO' : 'MANUAL'); }} aria-label="Modo automático" /><span /></label>
           </div>
-
-          {}
-          <button
-            onClick={() => handleManualCommand('TOGGLE_MODE')}
-            className={`w-full py-3 px-4 rounded-xl border text-xs font-bold flex items-center justify-between transition cursor-pointer ${
-              mode === 'AUTO'
-                ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-300'
-                : 'bg-violet-500/15 border-violet-500/50 text-violet-300'
-            }`}
-          >
-            <span className="flex items-center gap-2">
-              {mode === 'AUTO' ? <Zap className="w-4 h-4" /> : <Hand className="w-4 h-4" />}
-              {mode === 'AUTO' ? 'MODO AUTOMÁTICO (LDR)' : 'MODO MANUAL (APP)'}
-            </span>
-            <span className="text-[10px] uppercase tracking-wider opacity-80">Alternar</span>
-          </button>
-
-          {}
-          <div className="border-t border-slate-800 pt-3.5 space-y-3">
-            <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-              Telemetria em Tempo Real
-            </h3>
-
-            {}
-            <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3">
-              <div className="flex justify-between items-center text-xs mb-1.5">
-                <span className="text-slate-300 flex items-center gap-1.5">
-                  <Sun className="w-3.5 h-3.5 text-amber-400" />
-                  Sensor LDR (A1)
-                </span>
-                <span className="font-mono font-bold text-amber-300">
-                  {sky.ldrValue} / 1023
-                </span>
-              </div>
-              <div className="relative h-3 bg-slate-800 rounded-full overflow-hidden">
-                <div
-                  className={`h-full transition-[width] duration-100 ${
-                    sky.ldrValue >= LDR_THRESHOLD ? 'bg-amber-400' : 'bg-indigo-500'
-                  }`}
-                  style={{ width: `${(sky.ldrValue / 1023) * 100}%` }}
-                />
-                {}
-                <div
-                  className="absolute top-0 bottom-0 w-0.5 bg-white"
-                  style={{ left: `${(LDR_THRESHOLD / 1023) * 100}%` }}
-                  title="Limiar 700"
-                />
-              </div>
-              <div className="flex justify-between text-[10px] text-slate-400 mt-1">
-                <span>Escuro (&lt;700)</span>
-                <span className="text-white font-semibold">Limiar: 700</span>
-                <span>Claro (≥700)</span>
-              </div>
-            </div>
-
-            {}
-            <div className="grid grid-cols-2 gap-2">
-              <div
-                className={`rounded-xl border p-2.5 text-xs ${
-                  hitOpen
-                    ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
-                    : 'bg-slate-950/70 border-slate-800 text-slate-400'
-                }`}
-              >
-                <div className="font-mono font-bold">D2 · ABERTA</div>
-                <div className="text-[11px] mt-0.5">
-                  {hitOpen ? '● LOW (Acionado)' : '○ HIGH (Livre)'}
-                </div>
-              </div>
-              <div
-                className={`rounded-xl border p-2.5 text-xs ${
-                  hitClosed
-                    ? 'bg-amber-950/60 border-amber-500/50 text-amber-300'
-                    : 'bg-slate-950/70 border-slate-800 text-slate-400'
-                }`}
-              >
-                <div className="font-mono font-bold">D3 · FECHADA</div>
-                <div className="text-[11px] mt-0.5">
-                  {hitClosed ? '● LOW (Acionado)' : '○ HIGH (Livre)'}
-                </div>
-              </div>
-            </div>
+          {[
+            ['STANDARD', '☀️', 'Padrão de iluminação', 'Abre com mais luz e fecha no escuro.'],
+            ['INVERTED', '🌙', 'Inversão', 'Fecha com mais luz e abre no escuro.'],
+          ].map(([value, icon, title, description]) => (
+            <button key={value} className={`real-card real-rule ${autoRule === value ? 'selected' : ''}`} onClick={() => { setAutoRule(value); triggerWifi(); }} aria-pressed={autoRule === value}>
+              <span className="real-rule-icon">{icon}</span><span className="real-rule-info"><strong>{title}</strong><small>{description}</small></span><span>{autoRule === value ? '🔵' : '⚪'}</span>
+            </button>
+          ))}
+          <div className="real-card real-sensors">
+            <h3>📊 Sensores</h3>
+            <div><span>☀️ Luminosidade (LDR)</span><span className="real-bar"><i style={{ width: `${sky.ldrValue / 1023 * 100}%` }} /></span><b>{sky.ldrValue}</b></div>
+            <div><span>🔚 Fim de curso Aberto (D2)</span><em className={hitOpen ? 'active' : ''}>{hitOpen ? 'Ativo' : 'Inativo'}</em></div>
+            <div><span>🔚 Fim de curso Fechado (D3)</span><em className={hitClosed ? 'active' : ''}>{hitClosed ? 'Ativo' : 'Inativo'}</em></div>
+            <p>Limiar: 700 · Claro acima de 700</p>
           </div>
         </aside>
       </div>
