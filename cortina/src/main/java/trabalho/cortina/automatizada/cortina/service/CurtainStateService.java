@@ -15,6 +15,39 @@ public class CurtainStateService {
     private final AtomicReference<TelemetrySnapshot> telemetry =
         new AtomicReference<>(TelemetrySnapshot.offline());
 
+    // --- Long-polling do hardware ---
+    // version sobe a cada comando/configuracao nova vinda da pagina.
+    // lastSentVersion guarda a ultima versao entregue ao Arduino.
+    private final Object commandLock = new Object();
+    private long version = 0;
+    private long lastSentVersion = -1;
+
+    private void notifyCommandChanged() {
+        synchronized (commandLock) {
+            version++;
+            commandLock.notifyAll();
+        }
+    }
+
+    /**
+     * Segura a requisicao do Arduino ate existir um comando novo ou ate maxWaitMs.
+     * Se ja existe comando ainda nao entregue, responde na hora.
+     */
+    public String awaitHwCommand(long maxWaitMs) throws InterruptedException {
+        synchronized (commandLock) {
+            long deadline = System.currentTimeMillis() + maxWaitMs;
+            while (version == lastSentVersion) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    break;
+                }
+                commandLock.wait(remaining);
+            }
+            lastSentVersion = version;
+            return buildHwCommand();
+        }
+    }
+
     // --- Desired state mutators ---
 
     public void applyCommand(CurtainAction action) {
@@ -27,6 +60,7 @@ public class CurtainStateService {
         telemetry.updateAndGet(t -> new TelemetrySnapshot(
             nextState, t.luminosity(), t.limitOpen(), t.limitClose(), t.online(), t.lastSync()
         ));
+        notifyCommandChanged();
     }
 
     public void applyModeConfig(CurtainMode mode, AutoRule rule, int threshold) {
@@ -42,6 +76,7 @@ public class CurtainStateService {
                 return t;
             });
         }
+        notifyCommandChanged();
     }
 
     // --- Telemetry updater (called by HW sync) ---
@@ -85,6 +120,6 @@ public class CurtainStateService {
             case CLOSE -> "C";
             case STOP  -> "S";
         };
-        return "CMD:M=%s,R=%s,T=%s,TH=%d".formatted(m, r, t, d.lightThreshold());
+        return "CMD:M=%s,R=%s,T=%s,TH=%d\n".formatted(m, r, t, d.lightThreshold());
     }
 }

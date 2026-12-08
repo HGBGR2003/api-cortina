@@ -1,5 +1,7 @@
 package trabalho.cortina.automatizada.cortina.controller;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import trabalho.cortina.automatizada.cortina.domain.*;
@@ -12,6 +14,7 @@ import java.util.Map;
 @RequestMapping("/api/v1/curtain")
 public class CurtainController {
 
+    private static final Logger log = LoggerFactory.getLogger(CurtainController.class);
     private final CurtainStateService service;
 
     public CurtainController(CurtainStateService service) {
@@ -47,6 +50,7 @@ public class CurtainController {
             default -> throw new IllegalArgumentException("Unknown action: " + req.action());
         };
         service.applyCommand(action);
+        log.info("[API] POST /command action={} -> hwCmd={}", action, service.buildHwCommand().trim());
         return ResponseEntity.ok(Map.of("status", "ok", "action", action.name()));
     }
 
